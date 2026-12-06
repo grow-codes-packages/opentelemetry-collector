@@ -83,6 +83,12 @@ def _ping_request(cfg: OtelCollectorConfig, path: str) -> Request:
     )
 
 
+_OP_INIT_TELEMETRY = "opentelemetry-collector.init_telemetry"
+_OP_INIT_TRACING = "opentelemetry-collector.init_tracing"
+_OP_LOG_CLIENT = "opentelemetry-collector.log_client"
+_OP_LOG_EXPORTER = "opentelemetry-collector.log_exporter"
+
+
 def _closed_error(operation: str) -> CancelledError:
     return CancelledError(f"{operation}: client is closed")
 
@@ -205,38 +211,44 @@ class OtelCollectorClient(_ClientBase):
         self._check_open("server_version")
         return self._health.server_version(cancel=cancel)
 
-    def _own(self, resource: _T, stop: Callable[[], Any]) -> _T:
+    def _own(self, resource: _T, stop: Callable[[], Any], operation: str) -> _T:
+        """Track ``resource`` for :meth:`close`. When ``close()`` won the race it is stopped now
+        and :class:`CancelledError` is raised, so the caller never gets a leaked resource."""
         with self._lock:
             if not self._closed:
                 self._owned.append(stop)
                 return resource
         with contextlib.suppress(Exception):
             stop()
-        raise _closed_error("client")
+        raise _closed_error(operation)
 
     def init_telemetry(self, **kwargs: Any) -> TelemetryHandle:
         """:func:`init_telemetry` with this client's config; :meth:`close` shuts it down."""
+        self._check_open(_OP_INIT_TELEMETRY)
         handle = init_telemetry(self.config, **kwargs)
-        return self._own(handle, handle.shutdown)
+        return self._own(handle, handle.shutdown, _OP_INIT_TELEMETRY)
 
     def init_tracing(
         self, config: TracingConfig | None = None, **kwargs: Any
     ) -> CollectorTracingHandle:
         """:func:`init_tracing` with this client's config as defaults; :meth:`close` shuts it
-        down."""
+        down. :class:`CancelledError` once the client is closed (SPEC 2.4: nothing is started)."""
+        self._check_open(_OP_INIT_TRACING)
         handle = init_tracing(config, collector=self.config, **kwargs)
-        return self._own(handle, handle.shutdown)
+        return self._own(handle, handle.shutdown, _OP_INIT_TRACING)
 
     def log_client(self, **kwargs: Any) -> BatchingLogClient:
         """An OTLP :class:`BatchingLogClient` (:func:`create_log_client`); :meth:`close`
         flushes and closes it."""
+        self._check_open(_OP_LOG_CLIENT)
         client = create_log_client(self.config, **kwargs)
-        return self._own(client, client.close)
+        return self._own(client, client.close, _OP_LOG_CLIENT)
 
     def log_exporter(self) -> OtlpLogExporter:
         """A bare :class:`OtlpLogExporter` for this config; :meth:`close` shuts it down."""
+        self._check_open(_OP_LOG_EXPORTER)
         exporter = OtlpLogExporter(self.config)
-        return self._own(exporter, exporter.shutdown)
+        return self._own(exporter, exporter.shutdown, _OP_LOG_EXPORTER)
 
     def trace_query(self) -> CollectorTraceQueryClient:
         """Trace query client: the collector has none, every method raises
@@ -364,16 +376,14 @@ class AsyncOtelCollectorClient(_ClientBase):
         return await self._health.server_version()
 
     def _own(self, resource: _T, stop: Callable[[], Any]) -> _T:
+        # Every factory calls _check_open(<operation>) first and never awaits before this, so
+        # aclose() cannot run in between (one event loop thread).
         self._owned.append(stop)
         return resource
 
-    def _require_open(self) -> None:
-        if self._closed:
-            raise _closed_error("client")
-
     def init_telemetry(self, **kwargs: Any) -> TelemetryHandle:
         """:func:`init_telemetry` with this client's config; :meth:`aclose` shuts it down."""
-        self._require_open()
+        self._check_open(_OP_INIT_TELEMETRY)
         handle = init_telemetry(self.config, **kwargs)
         return self._own(handle, handle.shutdown)
 
@@ -382,20 +392,20 @@ class AsyncOtelCollectorClient(_ClientBase):
     ) -> CollectorTracingHandle:
         """:func:`init_tracing` with this client's config as defaults; :meth:`aclose` shuts it
         down."""
-        self._require_open()
+        self._check_open(_OP_INIT_TRACING)
         handle = init_tracing(config, collector=self.config, **kwargs)
         return self._own(handle, handle.shutdown)
 
     def log_client(self, **kwargs: Any) -> AsyncBatchingLogClient:
         """An OTLP :class:`AsyncBatchingLogClient` (:func:`create_async_log_client`); call it
         inside a running event loop. :meth:`aclose` flushes and closes it."""
-        self._require_open()
+        self._check_open(_OP_LOG_CLIENT)
         client = create_async_log_client(self.config, **kwargs)
         return self._own(client, client.close)
 
     def log_exporter(self) -> AsyncOtlpLogExporter:
         """A bare :class:`AsyncOtlpLogExporter`; :meth:`aclose` shuts it down."""
-        self._require_open()
+        self._check_open(_OP_LOG_EXPORTER)
         exporter = AsyncOtlpLogExporter(self.config)
         return self._own(exporter, exporter.shutdown)
 
