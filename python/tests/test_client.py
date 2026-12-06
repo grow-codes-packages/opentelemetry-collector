@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import grpc
@@ -274,6 +275,14 @@ def test_parsers() -> None:
 # --------------------------------------------------------------------------- lifecycle
 
 
+_FACTORIES: list[tuple[str, Callable[[Any], Any]]] = [
+    ("init_telemetry", lambda c: c.init_telemetry(set_global=False, traces=False, metrics=False)),
+    ("init_tracing", lambda c: c.init_tracing(set_global=False)),
+    ("log_client", lambda c: c.log_client()),
+    ("log_exporter", lambda c: c.log_exporter()),
+]
+
+
 def test_close_owned_resources_and_closed_client(server: MockServer) -> None:
     c = client(server, service_name="svc", metric_export_interval=60)
     handle = c.init_telemetry(set_global=False, traces=False, metrics=False)
@@ -289,10 +298,24 @@ def test_close_owned_resources_and_closed_client(server: MockServer) -> None:
     for call in (c.health, c.ping, c.server_version, c.wait_until_ready):
         with pytest.raises(sdk.CancelledError):
             call()
-    with pytest.raises(sdk.CancelledError):
-        c.log_exporter()
+    # SPEC 2.4: the factories fail with CANCELLED, name the operation and start nothing.
+    for name, factory in _FACTORIES:
+        with pytest.raises(
+            sdk.CancelledError, match=rf"^opentelemetry-collector\.{name}: client is closed"
+        ):
+            factory(c)
+    assert c._owned == []
     with pytest.raises(sdk.CancelledError):
         c.request(sdk.Request("GET", "/"))
+
+
+def test_own_after_close_stops_the_resource_and_names_the_operation(server: MockServer) -> None:
+    c = client(server)
+    c.close()
+    stopped: list[int] = []
+    with pytest.raises(sdk.CancelledError, match=r"^opentelemetry-collector\.init_tracing: "):
+        c._own(object(), lambda: stopped.append(1), "opentelemetry-collector.init_tracing")
+    assert stopped == [1] and c._owned == []
 
 
 def test_request_and_from_env(server: MockServer) -> None:
@@ -435,9 +458,12 @@ async def test_async_owned_resources_and_close(server: MockServer) -> None:
     assert handle.is_shut_down and tracing.is_shut_down
     assert logs.stats().queued == 0
     assert (await exporter.export([sdk.LogRecord("x")])).error is not None
-    for factory in (c.init_telemetry, c.init_tracing, c.log_client, c.log_exporter):
-        with pytest.raises(sdk.CancelledError):
-            factory()
+    for name, factory in _FACTORIES:
+        with pytest.raises(
+            sdk.CancelledError, match=rf"^opentelemetry-collector\.{name}: client is closed"
+        ):
+            factory(c)
+    assert c._owned == []
     with pytest.raises(sdk.CancelledError):
         await c.ping()
     assert "AsyncOtelCollectorClient(" in repr(c)
