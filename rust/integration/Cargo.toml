@@ -14,6 +14,6 @@ tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "time"] }
 serde_json = "1.0.120"
 async-trait = "0.1.80"
 # Test-only read-back of the Jaeger sidecar and the capture files (same version as the SDK's).
-reqwest = { version = "0.12.9", default-features = false, features = ["rustls-tls-native-roots"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 [workspace]
