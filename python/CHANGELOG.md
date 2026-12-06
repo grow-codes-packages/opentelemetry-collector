@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/grow-codes-packages/opentelemetry-collector/compare/python-v0.2.0...python-v0.3.0) (2026-12-06)
+
+
+### Features
+
+* **python:** tracing and log-client factories on a closed client raise CANCELLED ([#28](https://github.com/grow-codes-packages/opentelemetry-collector/issues/28)) ([f1eacec](https://github.com/grow-codes-packages/opentelemetry-collector/commit/f1eacec2b8762e432ed4bbc4d113a77778ea7d4b))
+
 ## [0.2.0](https://github.com/grow-codes-packages/opentelemetry-collector/compare/python-v0.1.1...python-v0.2.0) (2026-11-20)
 
 

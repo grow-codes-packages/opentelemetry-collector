@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/grow-codes-packages/opentelemetry-collector/compare/rust-v0.2.0...rust-v0.2.1) (2026-12-06)
+
+
+### Dependencies
+
+* **rust:** Bump url from 2.5.8 to 2.5.9 in /rust in the rust group across 1 directory ([#25](https://github.com/grow-codes-packages/opentelemetry-collector/issues/25)) ([542e1fd](https://github.com/grow-codes-packages/opentelemetry-collector/commit/542e1fddf0e2b1afb902ced6e667567b90ede6ed))
+
 ## [0.2.0](https://github.com/grow-codes-packages/opentelemetry-collector/compare/rust-v0.1.1...rust-v0.2.0) (2026-11-20)
 
 
