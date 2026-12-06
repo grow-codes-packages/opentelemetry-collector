@@ -319,7 +319,9 @@ async fn grpc_log_export() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::RateLimited, "{err}");
-    assert!(err.message().contains("queue full"), "{err}");
+    // opentelemetry-otlp >= 0.33 keeps only the gRPC code of a failed export (the status message
+    // is logged at DEBUG, never returned), so the collector's text is not part of the error.
+    assert!(err.message().contains("gRPC 8"), "{err}");
     assert!(!err.to_string().contains("grpc-secret-2"));
     *state.fail.lock().unwrap() = None;
     exp.shutdown().await.unwrap();

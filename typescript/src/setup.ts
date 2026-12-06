@@ -3,7 +3,7 @@
 
 import { OTLPTraceExporter as OtlpGrpcTraceExporter } from "@opentelemetry/exporter-trace-otlp-grpc";
 import { OTLPTraceExporter as OtlpProtoTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
-import type { SpanExporter } from "@opentelemetry/sdk-trace-base";
+import type { SpanExporter } from "@opentelemetry/sdk-trace";
 import { ConfigError, definedOnly, type EnvMap } from "./core/index.js";
 import { OtelCollectorConfig, type OtelCollectorConfigOptions } from "./config.js";
 import {

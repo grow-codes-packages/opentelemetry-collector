@@ -367,10 +367,20 @@ public final class TelemetryHandle implements AutoCloseable {
         first = first == null ? e : first;
       }
     }
-    try {
-      await(codes, deadline, timeout, "telemetry.shutdown");
-    } catch (OtelCollectorException e) {
-      first = first == null ? e : first;
+    CompletableResultCode all = CompletableResultCode.ofAll(codes);
+    all.join(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+    if (!all.isDone()) {
+      first =
+          first == null
+              ? new TimeoutException(
+                  "telemetry.shutdown: not completed within " + timeout.toMillis() + " ms")
+              : first;
+    } else if (!all.isSuccess()) {
+      // OpenTelemetry >= 1.68 reports a failed final export from shutdown(); never throw for it
+      java.util.logging.Logger.getLogger(TelemetryHandle.class.getName())
+          .log(
+              java.util.logging.Level.WARNING,
+              "telemetry.shutdown: an exporter failed; buffered telemetry may be lost");
     }
     if (first != null) {
       throw first;
