@@ -2,8 +2,7 @@
 // OpenTelemetry OTLP export delegates (http/protobuf or gRPC, OTLP retry rules), plus the
 // `createLogClient` helper that wraps it in the template `BatchingLogClient`.
 
-import type { HrTime } from "@opentelemetry/api";
-import type { SeverityNumber } from "@opentelemetry/api-logs";
+import type { HrTime, SeverityNumber } from "@opentelemetry/api";
 import { ExportResultCode, type ExportResult as OtelExportResult } from "@opentelemetry/core";
 import { OTLPExporterBase } from "@opentelemetry/otlp-exporter-base";
 import {
@@ -196,7 +195,7 @@ export class OtlpLogExporter implements LogExporter {
     let resource = this.#resources.get(key);
     if (resource === undefined) {
       if (this.#resources.size >= 64) this.#resources.clear();
-      resource = resourceFromAttributes(attributes as Record<string, never>);
+      resource = resourceFromAttributes(attributes);
       this.#resources.set(key, resource);
     }
     return resource;

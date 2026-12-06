@@ -10,7 +10,7 @@ import {
 } from "@opentelemetry/api";
 import { defaultResource, resourceFromAttributes, type Resource } from "@opentelemetry/resources";
 import type { MeterProvider, PushMetricExporter } from "@opentelemetry/sdk-metrics";
-import type { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+import type { TracerProvider } from "@opentelemetry/sdk-trace";
 import { TimeoutError, type EnvMap } from "./core/index.js";
 import { OtelCollectorConfig, type OtelCollectorConfigOptions } from "./config.js";
 import {
@@ -98,7 +98,7 @@ export interface TelemetryHandle extends MetricsApi {
   /** The tracing handle, when traces are enabled. */
   readonly tracing?: TracingHandle;
   /** The tracer provider, when traces are enabled. */
-  readonly tracerProvider?: NodeTracerProvider;
+  readonly tracerProvider?: TracerProvider;
   /** The OTLP log client, when logs are enabled. */
   readonly logClient?: LogClient;
   /** The meter provider, when metrics are enabled. */
@@ -177,9 +177,7 @@ export function initTelemetry(options: InitTelemetryOptions = {}): TelemetryHand
         : OtelCollectorConfig.fromEnv({}, options.env ?? process.env);
   const setGlobal = options.setGlobal ?? true;
   const resourceAttributes = Object.freeze(telemetryResourceAttributes(config, options.detect));
-  const resource = defaultResource().merge(
-    resourceFromAttributes(resourceAttributes as Record<string, never>),
-  );
+  const resource = defaultResource().merge(resourceFromAttributes(resourceAttributes));
 
   const tracesOpts = enabled(options.traces, config.traces);
   const logsOpts = enabled(options.logs, config.logs);

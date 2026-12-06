@@ -1,7 +1,7 @@
 // Service-owned: OTLP metrics — MeterProvider with the official OTLP metric exporter (periodic
 // reader), `meter`/`counter`/`histogram`/`gauge` helpers and optional Node.js runtime metrics.
 
-import { monitorEventLoopDelay, type IntervalHistogram } from "node:perf_hooks";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import {
   metrics,
   type BatchObservableCallback,
@@ -188,7 +188,7 @@ export interface RuntimeMetricsHandle {
  * `nodejs.eventloop.delay.p99` (s) and `process.uptime` (s).
  */
 export function registerRuntimeMetrics(meterInstance: Meter): RuntimeMetricsHandle {
-  let loop: IntervalHistogram | undefined;
+  let loop: ReturnType<typeof monitorEventLoopDelay> | undefined;
   try {
     loop = monitorEventLoopDelay({ resolution: 20 });
     loop.enable();

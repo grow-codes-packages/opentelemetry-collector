@@ -127,6 +127,9 @@ impl OtlpLogExporter {
                     .with_tonic()
                     .with_endpoint(endpoint.clone())
                     .with_timeout(self.config.export_timeout())
+                    // retries belong to the BatchingLogClient (SPEC §4); opentelemetry-otlp >= 0.33
+                    // would otherwise retry on its own as well
+                    .with_retry_policy(opentelemetry_otlp::RetryPolicy::disabled())
                     .with_metadata(grpc_metadata(&headers)?);
                 if gzip {
                     b = b.with_compression(opentelemetry_otlp::Compression::Gzip);
@@ -145,6 +148,7 @@ impl OtlpLogExporter {
                     .with_timeout(self.config.export_timeout())
                     .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
                     .with_headers(headers.into_iter().collect::<HashMap<_, _>>())
+                    .with_retry_policy(opentelemetry_otlp::RetryPolicy::disabled())
                     .with_http_client(client);
                 if gzip {
                     b = b.with_compression(opentelemetry_otlp::Compression::Gzip);
