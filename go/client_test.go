@@ -5,9 +5,17 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	lognoop "go.opentelemetry.io/otel/log/noop"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc/codes"
 )
 
@@ -194,7 +202,7 @@ func TestClientCore(t *testing.T) {
 	t.Run("core.close.idempotent", func(t *testing.T) {
 		c := newTestClient(t, ts.URL, authCfg)
 		calls := 0
-		if err := c.register(func(context.Context) error { calls++; return nil }); err != nil {
+		if err := c.register("test", func(context.Context) error { calls++; return nil }); err != nil {
 			t.Fatal(err)
 		}
 		first, second := c.Close(), c.Close()
@@ -210,20 +218,32 @@ func TestClientCore(t *testing.T) {
 		if _, err := c.Health(t.Context()); !errors.Is(err, ErrCancelled) {
 			t.Fatalf("health after close: %v", err)
 		}
-		if err := c.register(func(context.Context) error { return nil }); !errors.Is(err, ErrCancelled) {
-			t.Fatalf("register after close: %v", err)
+		teardownCalls := 0
+		err := c.register("testOp", func(context.Context) error {
+			// Verify register releases c.mu before invoking fn.
+			_ = c.isClosed()
+			teardownCalls++
+			return nil
+		})
+		assertClosedError(t, err, "testOp")
+		if teardownCalls != 1 {
+			t.Fatalf("register after close should tear down resource once, got %d", teardownCalls)
 		}
-		if _, err := c.LogExporter(); !errors.Is(err, ErrCancelled) {
-			t.Fatalf("exporter after close: %v", err)
+		if _, err := c.LogExporter(); err == nil {
+			t.Fatal("exporter after close succeeded")
+		} else {
+			assertClosedError(t, err, "logExporter")
 		}
-		if _, err := c.LogClient(LogClientOptions{}); !errors.Is(err, ErrCancelled) {
-			t.Fatalf("log client after close: %v", err)
+		if _, err := c.LogClient(LogClientOptions{}); err == nil {
+			t.Fatal("log client after close succeeded")
+		} else {
+			assertClosedError(t, err, "logClient")
 		}
 	})
 
 	t.Run("close reports closer errors", func(t *testing.T) {
 		c := newTestClient(t, ts.URL, nil)
-		_ = c.register(func(context.Context) error { return ValidationError("x", "boom") })
+		_ = c.register("test", func(context.Context) error { return ValidationError("x", "boom") })
 		if err := c.Close(); !errors.Is(err, ErrValidation) {
 			t.Fatalf("close: %v", err)
 		}
@@ -465,4 +485,282 @@ func TestClientGRPC(t *testing.T) {
 	if _, err := down.Ping(t.Context()); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("unreachable: %v", err)
 	}
+}
+
+type (
+	sentinelTP   struct{ tracenoop.TracerProvider }
+	sentinelMP   struct{ metricnoop.MeterProvider }
+	sentinelLP   struct{ lognoop.LoggerProvider }
+	sentinelProp struct{}
+)
+
+func (*sentinelProp) Inject(context.Context, propagation.TextMapCarrier) {}
+func (*sentinelProp) Extract(ctx context.Context, _ propagation.TextMapCarrier) context.Context {
+	return ctx
+}
+func (*sentinelProp) Fields() []string { return nil }
+
+type spySpanExporter struct {
+	shutdowns atomic.Int32
+}
+
+func (*spySpanExporter) ExportSpans(context.Context, []sdktrace.ReadOnlySpan) error { return nil }
+func (s *spySpanExporter) Shutdown(context.Context) error {
+	s.shutdowns.Add(1)
+	return nil
+}
+
+func assertClosedError(t *testing.T, err error, op string) {
+	t.Helper()
+	if !errors.Is(err, ErrCancelled) {
+		t.Fatalf("%s: expected ErrCancelled, got %v", op, err)
+	}
+	if errors.Is(err, ErrConfig) {
+		t.Fatalf("%s: must not return ErrConfig, got %v", op, err)
+	}
+	var e *Error
+	if !errors.As(err, &e) {
+		t.Fatalf("%s: expected *Error, got %T (%v)", op, err, err)
+	}
+	if e.Code != ErrorCodeCancelled || e.Retryable {
+		t.Fatalf("%s: expected non-retryable CANCELLED, got code=%s retryable=%v", op, e.Code, e.Retryable)
+	}
+	want := op + ": client is closed"
+	if e.Message != want || !strings.Contains(err.Error(), op) || !strings.Contains(err.Error(), "client is closed") {
+		t.Fatalf("%s: expected message %q, got %q", op, want, err.Error())
+	}
+}
+
+func TestClientClosedFactories(t *testing.T) {
+	prevTP := otel.GetTracerProvider()
+	prevMP := otel.GetMeterProvider()
+	prevLP := otel.GetLoggerProvider()
+	prevProp := otel.GetTextMapPropagator()
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prevTP)
+		otel.SetMeterProvider(prevMP)
+		otel.SetLoggerProvider(prevLP)
+		otel.SetTextMapPropagator(prevProp)
+	})
+
+	stp := &sentinelTP{}
+	smp := &sentinelMP{}
+	slp := &sentinelLP{}
+	sprop := &sentinelProp{}
+	otel.SetTracerProvider(stp)
+	otel.SetMeterProvider(smp)
+	otel.SetLoggerProvider(slp)
+	otel.SetTextMapPropagator(sprop)
+
+	assertGlobalsUnchanged := func(t *testing.T, label string) {
+		t.Helper()
+		if otel.GetTracerProvider() != stp {
+			t.Fatalf("%s: mutated global TracerProvider", label)
+		}
+		if otel.GetMeterProvider() != smp {
+			t.Fatalf("%s: mutated global MeterProvider", label)
+		}
+		if otel.GetLoggerProvider() != slp {
+			t.Fatalf("%s: mutated global LoggerProvider", label)
+		}
+		if otel.GetTextMapPropagator() != sprop {
+			t.Fatalf("%s: mutated global TextMapPropagator", label)
+		}
+	}
+
+	ts := collectorMock(t)
+	c := newTestClient(t, ts.URL, func(cfg *Config) {
+		cfg.DisableSetGlobal = false
+		cfg.ServiceName = "closed-test"
+	})
+	if err := c.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	t.Run("LogExporter fails with CANCELLED before config validation", func(t *testing.T) {
+		exp, err := c.LogExporter()
+		if exp != nil {
+			t.Fatalf("expected nil exporter, got %v", exp)
+		}
+		assertClosedError(t, err, "logExporter")
+
+		bad := newTestClient(t, ts.URL, nil)
+		_ = bad.Close()
+		bad.cfg.TLS.CACertPath = "/does/not/exist"
+		if exp, err := bad.LogExporter(); exp != nil {
+			t.Fatalf("expected nil exporter, got %v", exp)
+		} else {
+			assertClosedError(t, err, "logExporter")
+		}
+	})
+
+	t.Run("LogClient fails with CANCELLED before config validation or starting batcher", func(t *testing.T) {
+		lc, err := c.LogClient(LogClientOptions{})
+		if lc != nil {
+			t.Fatalf("expected nil log client, got %v", lc)
+		}
+		assertClosedError(t, err, "logClient")
+
+		// Invalid DropPolicy would normally fail with ErrConfig.
+		lc, err = c.LogClient(LogClientOptions{Batch: BatchOptions{DropPolicy: "invalid"}})
+		if lc != nil {
+			t.Fatalf("expected nil log client, got %v", lc)
+		}
+		assertClosedError(t, err, "logClient")
+	})
+
+	t.Run("InitTelemetry fails with CANCELLED before validation, factory, or globals", func(t *testing.T) {
+		var factoryCalled atomic.Bool
+		h, err := c.InitTelemetry(t.Context(),
+			WithTraceExporterFactory(func(context.Context, TracingConfig) (sdktrace.SpanExporter, error) {
+				factoryCalled.Store(true)
+				return nil, ConfigError("factory must not be called")
+			}),
+		)
+		if h != nil {
+			t.Fatalf("expected nil telemetry handle, got %v", h)
+		}
+		assertClosedError(t, err, "initTelemetry")
+		if factoryCalled.Load() {
+			t.Fatal("trace exporter factory was invoked on closed client")
+		}
+		assertGlobalsUnchanged(t, "InitTelemetry")
+
+		// Invalid config on closed client must still return CANCELLED, never CONFIG.
+		bad := newTestClient(t, ts.URL, nil)
+		_ = bad.Close()
+		bad.cfg.Protocol = ProtocolNative
+		bad.cfg.TLS.CACertPath = "/does/not/exist"
+		if h, err := bad.InitTelemetry(t.Context()); h != nil {
+			t.Fatalf("expected nil telemetry handle, got %v", h)
+		} else {
+			assertClosedError(t, err, "initTelemetry")
+		}
+		assertGlobalsUnchanged(t, "InitTelemetry invalid config")
+	})
+
+	t.Run("InitTracing fails with CANCELLED before ProtocolNative, validation, factory, or globals", func(t *testing.T) {
+		var factoryCalled atomic.Bool
+		for _, tc := range []struct {
+			name string
+			cfg  TracingConfig
+		}{
+			{"default", TracingConfig{}},
+			{"protocol native", TracingConfig{Protocol: ProtocolNative}},
+			{"invalid sampler", TracingConfig{Sampler: "not-a-sampler"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h, err := c.InitTracing(t.Context(), tc.cfg,
+					WithExporterFactory(func(context.Context, TracingConfig) (sdktrace.SpanExporter, error) {
+						factoryCalled.Store(true)
+						return nil, ConfigError("factory must not be called")
+					}),
+				)
+				if h != nil {
+					t.Fatalf("expected nil tracing handle, got %v", h)
+				}
+				assertClosedError(t, err, "initTracing")
+				if factoryCalled.Load() {
+					t.Fatal("span exporter factory was invoked on closed client")
+				}
+				assertGlobalsUnchanged(t, "InitTracing/"+tc.name)
+			})
+		}
+	})
+
+	c.mu.Lock()
+	leaked := len(c.closers)
+	c.mu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("expected 0 registered closers on closed client, got %d", leaked)
+	}
+}
+
+func TestClientCloseRegisterRace(t *testing.T) {
+	ts := collectorMock(t)
+
+	t.Run("InitTracing concurrent Close tears down handle", func(t *testing.T) {
+		c := newTestClient(t, ts.URL, func(cfg *Config) {
+			cfg.DisableSetGlobal = true
+			cfg.ResourceDetectors = []string{}
+		})
+		spy := &spySpanExporter{}
+		h, err := c.InitTracing(t.Context(), TracingConfig{DisableSetGlobal: true},
+			WithExporterFactory(func(context.Context, TracingConfig) (sdktrace.SpanExporter, error) {
+				// Simulate Close() winning the race before register().
+				_ = c.Close()
+				return spy, nil
+			}),
+		)
+		if h != nil {
+			t.Fatalf("expected nil handle, got %v", h)
+		}
+		assertClosedError(t, err, "initTracing")
+		if spy.shutdowns.Load() != 1 {
+			t.Fatalf("expected raced exporter to be shut down once, got %d", spy.shutdowns.Load())
+		}
+	})
+
+	t.Run("InitTelemetry concurrent Close tears down handle", func(t *testing.T) {
+		c := newTestClient(t, ts.URL, func(cfg *Config) {
+			cfg.DisableSetGlobal = true
+			cfg.DisableMetrics = true
+			cfg.DisableLogs = true
+			cfg.ResourceDetectors = []string{}
+		})
+		spy := &spySpanExporter{}
+		h, err := c.InitTelemetry(t.Context(),
+			WithTraceExporterFactory(func(context.Context, TracingConfig) (sdktrace.SpanExporter, error) {
+				// Simulate Close() winning the race before register().
+				_ = c.Close()
+				return spy, nil
+			}),
+		)
+		if h != nil {
+			t.Fatalf("expected nil handle, got %v", h)
+		}
+		assertClosedError(t, err, "initTelemetry")
+		if spy.shutdowns.Load() != 1 {
+			t.Fatalf("expected raced telemetry exporter to be shut down once, got %d", spy.shutdowns.Load())
+		}
+	})
+
+	t.Run("concurrent register and Close invokes every closer once", func(t *testing.T) {
+		const workers = 32
+		for iter := range 20 {
+			c := newTestClient(t, ts.URL, nil)
+			var counts [workers]atomic.Int32
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(workers + 1)
+			var regErrs [workers]error
+			for i := range workers {
+				go func(idx int) {
+					defer wg.Done()
+					<-start
+					regErrs[idx] = c.register("raceOp", func(context.Context) error {
+						// Touching c.isClosed() inside the closer verifies fn runs outside c.mu.
+						_ = c.isClosed()
+						counts[idx].Add(1)
+						return nil
+					})
+				}(i)
+			}
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = c.Close()
+			}()
+			close(start)
+			wg.Wait()
+			for i := range workers {
+				if regErrs[i] != nil {
+					assertClosedError(t, regErrs[i], "raceOp")
+				}
+				if got := counts[i].Load(); got != 1 {
+					t.Fatalf("iter %d worker %d: closer ran %d times, want 1", iter, i, got)
+				}
+			}
+		}
+	})
 }

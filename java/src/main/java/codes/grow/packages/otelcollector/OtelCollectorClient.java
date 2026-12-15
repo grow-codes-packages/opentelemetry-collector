@@ -119,6 +119,12 @@ public final class OtelCollectorClient implements AutoCloseable {
     return transport;
   }
 
+  private void ensureOpen(String operation) {
+    if (closed.get()) {
+      throw new CancelledException(operation + ": client is closed");
+    }
+  }
+
   /**
    * Registers a resource closed with the client.
    *
@@ -126,6 +132,10 @@ public final class OtelCollectorClient implements AutoCloseable {
    * @throws CancelledException when the client is closed (the resource is closed first)
    */
   public void register(AutoCloseable resource) {
+    register(resource, "register");
+  }
+
+  void register(AutoCloseable resource, String operation) {
     synchronized (resources) {
       if (!closed.get()) {
         resources.add(resource);
@@ -133,7 +143,7 @@ public final class OtelCollectorClient implements AutoCloseable {
       }
     }
     closeQuietly(resource);
-    throw new CancelledException("client is closed");
+    throw new CancelledException(operation + ": client is closed");
   }
 
   /**
@@ -321,8 +331,10 @@ public final class OtelCollectorClient implements AutoCloseable {
    * {@link #close()} shuts the handle down.
    *
    * @return the handle
+   * @throws CancelledException when the client is closed
    */
   public TelemetryHandle initTelemetry() {
+    ensureOpen("initTelemetry");
     return initTelemetry(TelemetryOptions.defaults());
   }
 
@@ -332,10 +344,12 @@ public final class OtelCollectorClient implements AutoCloseable {
    *
    * @param options options
    * @return the handle
+   * @throws CancelledException when the client is closed
    */
   public TelemetryHandle initTelemetry(TelemetryOptions options) {
+    ensureOpen("initTelemetry");
     TelemetryHandle h = OtelCollectorTelemetry.initTelemetry(config, options);
-    register(h);
+    register(h, "initTelemetry");
     return h;
   }
 
@@ -343,10 +357,12 @@ public final class OtelCollectorClient implements AutoCloseable {
    * Tracing with every setting from this client's config; {@link #close()} shuts it down.
    *
    * @return the handle
+   * @throws CancelledException when the client is closed
    */
   public TracingHandle initTracing() {
+    ensureOpen("initTracing");
     TracingHandle h = OtelCollectorTracing.initTracing(config);
-    register(h);
+    register(h, "initTracing");
     return h;
   }
 
@@ -356,10 +372,12 @@ public final class OtelCollectorClient implements AutoCloseable {
    *
    * @param tracing explicit tracing config
    * @return the handle
+   * @throws CancelledException when the client is closed
    */
   public TracingHandle initTracing(TracingConfig tracing) {
+    ensureOpen("initTracing");
     TracingHandle h = OtelCollectorTracing.initTracing(tracing, config);
-    register(h);
+    register(h, "initTracing");
     return h;
   }
 
@@ -367,10 +385,12 @@ public final class OtelCollectorClient implements AutoCloseable {
    * An OTLP log client with the configured batch options; {@link #close()} flushes and closes it.
    *
    * @return the log client
+   * @throws CancelledException when the client is closed
    */
   public BatchingLogClient logClient() {
+    ensureOpen("logClient");
     BatchingLogClient c = OtelCollectorLogs.createLogClient(config);
-    register(c);
+    register(c, "logClient");
     return c;
   }
 
@@ -379,10 +399,12 @@ public final class OtelCollectorClient implements AutoCloseable {
    *
    * @param batch batch options
    * @return the log client
+   * @throws CancelledException when the client is closed
    */
   public BatchingLogClient logClient(BatchOptions batch) {
+    ensureOpen("logClient");
     BatchingLogClient c = OtelCollectorLogs.createLogClient(config, batch);
-    register(c);
+    register(c, "logClient");
     return c;
   }
 
@@ -390,10 +412,12 @@ public final class OtelCollectorClient implements AutoCloseable {
    * A bare OTLP log exporter for this config; {@link #close()} shuts it down.
    *
    * @return the exporter
+   * @throws CancelledException when the client is closed
    */
   public OtlpLogExporter logExporter() {
+    ensureOpen("logExporter");
     OtlpLogExporter e = new OtlpLogExporter(config);
-    register(() -> e.shutdown().join());
+    register(() -> e.shutdown().join(), "logExporter");
     return e;
   }
 

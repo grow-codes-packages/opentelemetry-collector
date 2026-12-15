@@ -46,18 +46,13 @@ function closedError(operation: string): CancelledError {
   return new CancelledError(`${operation}: client is closed`);
 }
 
-interface Closeable {
-  close?(): Promise<void>;
-  shutdown?(): Promise<void>;
-}
-
 /** Client for an OpenTelemetry Collector. */
 export class OtelCollectorClient {
   /** The immutable configuration. */
   readonly config: OtelCollectorConfig;
   readonly #transport: HttpTransport;
   readonly #health: CollectorHealthClient;
-  readonly #owned = new Set<Closeable>();
+  readonly #owned = new Set<() => Promise<void>>();
   readonly #internals: ClientInternals;
   #closing: Promise<void> | null = null;
 
@@ -93,18 +88,26 @@ export class OtelCollectorClient {
     return this.#health;
   }
 
+  #isClosed(): boolean {
+    return this.#closing !== null || this.#transport.closed;
+  }
+
+  #ensureOpen(operation: string): void {
+    if (this.#isClosed()) throw closedError(operation);
+  }
+
   /**
    * Unauthenticated health: `GET {healthUrl}` (port 13133), falling back to zpages when the
    * health endpoint is unreachable. Never throws for an unhealthy or unreachable collector.
    */
   health(options: CallOptions = {}): Promise<HealthStatus> {
-    if (this.#closing !== null) return Promise.reject(closedError("health"));
+    if (this.#isClosed()) return Promise.reject(closedError("health"));
     return this.#health.health(options);
   }
 
   /** Polls {@link health} until healthy; `TimeoutError` after `timeoutMs` (default 30 000). */
   waitUntilReady(timeoutMs?: number, options: WaitUntilReadyOptions = {}): Promise<HealthStatus> {
-    if (this.#closing !== null) return Promise.reject(closedError("waitUntilReady"));
+    if (this.#isClosed()) return Promise.reject(closedError("waitUntilReady"));
     return this.#health.waitUntilReady(timeoutMs, options);
   }
 
@@ -115,7 +118,7 @@ export class OtelCollectorClient {
    * UNAUTHENTICATED, `PermissionDeniedError` on 403, `NotFoundError` for a wrong path.
    */
   async ping(options: CallOptions = {}): Promise<number> {
-    if (this.#closing !== null) throw closedError("ping");
+    this.#ensureOpen("ping");
     const start = performance.now();
     if (this.config.protocol === "grpc") await this.#grpcPing(options);
     else
@@ -181,22 +184,24 @@ export class OtelCollectorClient {
    * at `telemetryUrl`; `UnsupportedError` when neither is reachable.
    */
   serverVersion(options: CallOptions = {}): Promise<string> {
-    if (this.#closing !== null) return Promise.reject(closedError("serverVersion"));
+    if (this.#isClosed()) return Promise.reject(closedError("serverVersion"));
     return this.#health.serverVersion(options);
   }
 
-  #own<T extends Closeable>(resource: T): T {
-    if (this.#closing !== null) {
-      void (resource.shutdown?.() ?? resource.close?.());
-      throw closedError("client");
+  #own<T>(resource: T, stop: () => Promise<void>, operation: string): T {
+    if (this.#isClosed()) {
+      void stop().catch(() => undefined);
+      throw closedError(operation);
     }
-    this.#owned.add(resource);
+    this.#owned.add(stop);
     return resource;
   }
 
   /** {@link initTelemetry} with this client's config; `close()` shuts the handle down. */
   initTelemetry(options: Omit<InitTelemetryOptions, "config" | "env"> = {}): TelemetryHandle {
-    return this.#own(initTelemetry({ ...options, config: this.config }));
+    this.#ensureOpen("initTelemetry");
+    const handle = initTelemetry({ ...options, config: this.config });
+    return this.#own(handle, () => handle.shutdown(), "initTelemetry");
   }
 
   /** {@link initTracing} with this client's config as defaults; `close()` shuts it down. */
@@ -204,17 +209,23 @@ export class OtelCollectorClient {
     config: CollectorTracingConfig = {},
     options: Omit<CollectorInitTracingOptions, "collector" | "env"> = {},
   ): CollectorTracingHandle {
-    return this.#own(initTracing(config, { ...options, collector: this.config }));
+    this.#ensureOpen("initTracing");
+    const handle = initTracing(config, { ...options, collector: this.config });
+    return this.#own(handle, () => handle.shutdown(), "initTracing");
   }
 
   /** An OTLP {@link LogClient}; `close()` flushes and closes it. */
   logClient(options: CreateLogClientOptions = {}): BatchingLogClient {
-    return this.#own(createLogClient(this.config, options));
+    this.#ensureOpen("logClient");
+    const logs = createLogClient(this.config, options);
+    return this.#own(logs, () => logs.close(), "logClient");
   }
 
   /** A bare OTLP log exporter for this config; `close()` shuts it down. */
   logExporter(): OtlpLogExporter {
-    return this.#own(new OtlpLogExporter(this.config));
+    this.#ensureOpen("logExporter");
+    const exporter = new OtlpLogExporter(this.config);
+    return this.#own(exporter, () => exporter.shutdown(), "logExporter");
   }
 
   /** Trace query client: the collector has none, every method throws `UnsupportedError`. */
@@ -235,11 +246,7 @@ export class OtelCollectorClient {
     this.#closing ??= (async () => {
       const owned = [...this.#owned];
       this.#owned.clear();
-      await Promise.allSettled(
-        owned.map((r) =>
-          r.shutdown !== undefined ? r.shutdown() : (r.close?.() ?? Promise.resolve()),
-        ),
-      );
+      await Promise.allSettled(owned.map((stop) => stop()));
       await Promise.all([this.#transport.close(), this.#health.close()]);
     })();
     return this.#closing;

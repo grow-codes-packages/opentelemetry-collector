@@ -12,9 +12,18 @@ use std::time::Duration;
 use common::{closed_port, fast_retry};
 use grow_opentelemetry_collector as sdk;
 use sdk::core::ErrorCode;
-use sdk::logging::{LogQueryClient, SearchOptions, TailOptions, WaitOptions};
-use sdk::tracing::{DependencyOptions, TraceQueryClient, TraceSearchQuery, WaitForTraceOptions};
-use sdk::{CollectorHealthClient, Signal};
+use sdk::logging::{
+    BatchOptions, LogClient, LogEntry, LogQueryClient, SearchOptions, Severity, TailOptions,
+    WaitOptions,
+};
+use sdk::opentelemetry::trace::Tracer as _;
+use sdk::opentelemetry_sdk::error::OTelSdkResult;
+use sdk::opentelemetry_sdk::trace::{SdkTracerProvider, Span, SpanData, SpanProcessor};
+use sdk::tracing::{
+    DependencyOptions, Protocol, TraceQueryClient, TraceSearchQuery, TracingConfig,
+    WaitForTraceOptions,
+};
+use sdk::{CollectorHealthClient, LogClientOptions, Signal, TelemetryOptions};
 use serde_json::json;
 use wiremock::matchers::{body_bytes, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -475,6 +484,31 @@ async fn query_clients_are_unsupported() {
     );
 }
 
+fn assert_closed(err: sdk::Error, op: &str) {
+    assert_eq!(err.code(), ErrorCode::Cancelled, "{err}");
+    assert!(!err.is_retryable(), "{err}");
+    assert_eq!(err.message(), format!("{op}: client is closed"), "{err}");
+}
+
+#[derive(Debug)]
+struct CountingSpanProcessor(Arc<AtomicU32>);
+
+impl SpanProcessor for CountingSpanProcessor {
+    fn on_start(&self, _span: &mut Span, _cx: &sdk::opentelemetry::Context) {}
+
+    fn on_end(&self, _span: SpanData) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn core_close_idempotent() {
     let server = collector().await;
@@ -488,35 +522,44 @@ async fn core_close_idempotent() {
     });
     let exporter = c.log_exporter().unwrap();
     let lc = c.log_client(Default::default()).unwrap();
+    let telemetry = c
+        .init_telemetry(TelemetryOptions {
+            set_global: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let tracing = c
+        .init_tracing(TracingConfig::new("svc").with_set_global(false))
+        .unwrap();
     assert!(!c.is_closed());
     c.close().await;
     c.close().await;
     assert!(c.is_closed());
     assert_eq!(closed.load(Ordering::SeqCst), 1);
-    assert_eq!(c.ping().await.unwrap_err().code(), ErrorCode::Cancelled);
-    assert_eq!(
-        c.server_version().await.unwrap_err().code(),
-        ErrorCode::Cancelled
-    );
+    assert_closed(c.ping().await.unwrap_err(), "ping");
+    assert_closed(c.server_version().await.unwrap_err(), "serverVersion");
     assert!(c.transport().is_closed());
-    // Factories on a closed client fail with CANCELLED, like every other call.
-    assert_eq!(c.log_exporter().unwrap_err().code(), ErrorCode::Cancelled);
-    assert_eq!(
-        c.log_client(Default::default()).unwrap_err().code(),
-        ErrorCode::Cancelled
+    // Factories on a closed client fail with CANCELLED, non-retryable, and op name.
+    assert_closed(c.log_exporter().unwrap_err(), "log_exporter");
+    assert_closed(c.log_client(Default::default()).unwrap_err(), "log_client");
+    assert_closed(
+        c.init_telemetry(Default::default()).unwrap_err(),
+        "init_telemetry",
     );
-    assert_eq!(
-        c.init_telemetry(Default::default()).unwrap_err().code(),
-        ErrorCode::Cancelled
+    assert_closed(
+        c.init_tracing(TracingConfig::new("svc")).unwrap_err(),
+        "init_tracing",
     );
-    assert_eq!(
-        c.init_tracing(sdk::tracing::TracingConfig::new("svc"))
-            .unwrap_err()
-            .code(),
-        ErrorCode::Cancelled
-    );
-    // The exporter and log client were shut down by close().
-    use sdk::logging::{ExportOptions, LogClient, LogExporter, LogRecord, Severity};
+    // Late on_close registration runs immediately in the background.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    c.on_close(move || {
+        Box::pin(async move {
+            let _ = tx.send(());
+        })
+    });
+    rx.await.unwrap();
+    // Every resource created before close() was shut down by close().
+    use sdk::logging::{ExportOptions, LogExporter, LogRecord};
     let err = exporter
         .export(
             &[LogRecord::new(Severity::Info, "x")],
@@ -526,6 +569,194 @@ async fn core_close_idempotent() {
         .unwrap_err();
     assert_eq!(err.code(), ErrorCode::Cancelled);
     assert!(lc.close().await.is_ok());
+    assert!(telemetry.is_shutdown());
+    assert!(tracing.is_shutdown());
+}
+
+#[tokio::test]
+async fn closed_client_factories_precedence_and_no_side_effects() {
+    let server = MockServer::start().await;
+    let c = client(&server.uri());
+    let invalid_batch = BatchOptions::default().max_queue_size(0);
+
+    // On an open client these fail with CONFIG.
+    assert_eq!(
+        c.log_client(LogClientOptions {
+            batch: Some(invalid_batch.clone()),
+            ..Default::default()
+        })
+        .unwrap_err()
+        .code(),
+        ErrorCode::Config
+    );
+    assert_eq!(
+        c.init_telemetry(TelemetryOptions {
+            log_batch: Some(invalid_batch.clone()),
+            set_global: Some(false),
+            ..Default::default()
+        })
+        .unwrap_err()
+        .code(),
+        ErrorCode::Config
+    );
+    assert_eq!(
+        c.init_tracing(
+            TracingConfig::new("svc")
+                .with_protocol(Protocol::Native)
+                .with_set_global(false),
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::Config
+    );
+
+    // Install a sentinel global tracer provider before calling closed factories.
+    let spans = Arc::new(AtomicU32::new(0));
+    let sentinel = SdkTracerProvider::builder()
+        .with_span_processor(CountingSpanProcessor(Arc::clone(&spans)))
+        .build();
+    sdk::opentelemetry::global::set_tracer_provider(sentinel.clone());
+
+    c.close().await;
+
+    // On a closed client, CANCELLED takes precedence over CONFIG and touches nothing.
+    assert_closed(c.log_exporter().unwrap_err(), "log_exporter");
+    assert_closed(
+        c.log_client(LogClientOptions {
+            batch: Some(invalid_batch.clone()),
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "log_client",
+    );
+    assert_closed(
+        c.init_telemetry(TelemetryOptions {
+            log_batch: Some(invalid_batch),
+            set_global: Some(true),
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "init_telemetry",
+    );
+    assert_closed(
+        c.init_telemetry(TelemetryOptions {
+            set_global: Some(true),
+            ..Default::default()
+        })
+        .unwrap_err(),
+        "init_telemetry",
+    );
+    assert_closed(
+        c.init_tracing(
+            TracingConfig::new("svc")
+                .with_protocol(Protocol::Native)
+                .with_set_global(true),
+        )
+        .unwrap_err(),
+        "init_tracing",
+    );
+    assert_closed(
+        c.init_tracing(TracingConfig::new("svc").with_set_global(true))
+            .unwrap_err(),
+        "init_tracing",
+    );
+
+    // Precedence over "must be called inside a tokio runtime" (CONFIG) on a closed client.
+    let closed_client = c.clone();
+    std::thread::spawn(move || {
+        assert_closed(closed_client.log_exporter().unwrap_err(), "log_exporter");
+        assert_closed(
+            closed_client.log_client(Default::default()).unwrap_err(),
+            "log_client",
+        );
+        assert_closed(
+            closed_client
+                .init_telemetry(TelemetryOptions {
+                    set_global: Some(true),
+                    ..Default::default()
+                })
+                .unwrap_err(),
+            "init_telemetry",
+        );
+        assert_closed(
+            closed_client
+                .init_tracing(TracingConfig::new("svc").with_set_global(true))
+                .unwrap_err(),
+            "init_tracing",
+        );
+    })
+    .join()
+    .unwrap();
+
+    // Global tracer provider was NOT replaced by closed init_telemetry / init_tracing calls.
+    sdk::opentelemetry::global::tracer("sentinel").in_span("check", |_| {});
+    assert_eq!(spans.load(Ordering::SeqCst), 1);
+    let _ = sentinel.shutdown();
+
+    // No network calls were made to the collector.
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_race_with_factories_never_leaks() {
+    use sdk::logging::{ExportOptions, LogExporter, LogRecord};
+
+    let url = base_url();
+    for _ in 0..8 {
+        let c = client(&url);
+        let c1 = c.clone();
+        let c2 = c.clone();
+        let c3 = c.clone();
+        let c4 = c.clone();
+        let c_close = c.clone();
+
+        let (t1, t2, t3, t4, tc) = tokio::join!(
+            tokio::spawn(async move { c1.log_exporter() }),
+            tokio::spawn(async move { c2.log_client(Default::default()) }),
+            tokio::spawn(async move {
+                c3.init_telemetry(TelemetryOptions {
+                    set_global: Some(false),
+                    ..Default::default()
+                })
+            }),
+            tokio::spawn(async move {
+                c4.init_tracing(TracingConfig::new("race").with_set_global(false))
+            }),
+            tokio::spawn(async move {
+                c_close.close().await;
+            }),
+        );
+        tc.unwrap();
+
+        match t1.unwrap() {
+            Ok(exp) => {
+                let err = exp
+                    .export(
+                        &[LogRecord::new(Severity::Info, "x")],
+                        ExportOptions::default(),
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code(), ErrorCode::Cancelled);
+            }
+            Err(e) => assert_closed(e, "log_exporter"),
+        }
+        match t2.unwrap() {
+            Ok(lc) => {
+                lc.send(LogEntry::from("after-close"));
+                assert_eq!(lc.stats().dropped, 1);
+            }
+            Err(e) => assert_closed(e, "log_client"),
+        }
+        match t3.unwrap() {
+            Ok(h) => assert!(h.is_shutdown()),
+            Err(e) => assert_closed(e, "init_telemetry"),
+        }
+        match t4.unwrap() {
+            Ok(h) => assert!(h.is_shutdown()),
+            Err(e) => assert_closed(e, "init_tracing"),
+        }
+    }
 }
 
 #[tokio::test]

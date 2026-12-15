@@ -4,7 +4,7 @@
 //! own `target_info` metric), the OTLP log exporter and log client, `init_telemetry`,
 //! `init_tracing` and the (unsupported) query clients.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
@@ -15,7 +15,6 @@ use tonic::codec::CompressionEncoding;
 use tonic::transport::{Channel, Endpoint};
 
 use crate::config::{OtelCollectorConfig, Signal};
-use crate::core::lifecycle::CloseGroup;
 use crate::core::transport::default_user_agent;
 use crate::core::{Error, ErrorCode, HealthStatus, HttpTransport, Result};
 use crate::health::{servicez_url, CollectorHealthClient};
@@ -44,6 +43,14 @@ impl std::fmt::Debug for OtelCollectorClient {
     }
 }
 
+type CloseFn = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
+
+#[derive(Default)]
+struct CloseState {
+    closed: bool,
+    callbacks: Vec<CloseFn>,
+}
+
 struct Inner {
     config: OtelCollectorConfig,
     transport: HttpTransport,
@@ -51,7 +58,7 @@ struct Inner {
     health: CollectorHealthClient,
     grpc: Option<GrpcPing>,
     secrets: Vec<String>,
-    on_close: CloseGroup,
+    close: Mutex<CloseState>,
 }
 
 /// The lazily connecting gRPC channel of `ping()` over OTLP/gRPC.
@@ -116,7 +123,7 @@ impl OtelCollectorClient {
                 health,
                 grpc,
                 secrets,
-                on_close: CloseGroup::new(),
+                close: Mutex::new(CloseState::default()),
             }),
         })
     }
@@ -141,7 +148,15 @@ impl OtelCollectorClient {
     where
         F: FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
     {
-        self.inner.on_close.register(f);
+        let mut state = self.close_state();
+        if state.closed || self.inner.transport.is_closed() {
+            drop(state);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(f());
+            }
+            return;
+        }
+        state.callbacks.push(Box::new(f));
     }
 
     /// The health client of this collector (shares the client's connections).
@@ -282,79 +297,120 @@ impl OtelCollectorClient {
     /// A new OTLP log exporter for the client's configuration. [`close`](Self::close) shuts
     /// it down; `CANCELLED` after `close`.
     pub fn log_exporter(&self) -> Result<Arc<OtlpLogExporter>> {
-        self.check_open("log_exporter")?;
-        let e = Arc::new(OtlpLogExporter::new(&self.inner.config)?);
-        let closer = Arc::clone(&e);
-        self.on_close(move || {
-            Box::pin(async move {
-                let _ = crate::logging::LogExporter::shutdown(&*closer).await;
-            })
-        });
-        Ok(e)
+        self.create_managed(
+            "log_exporter",
+            || Ok(Arc::new(OtlpLogExporter::new(&self.inner.config)?)),
+            |e| {
+                let closer = Arc::clone(e);
+                Box::new(move || {
+                    Box::pin(async move {
+                        let _ = crate::logging::LogExporter::shutdown(&*closer).await;
+                    })
+                })
+            },
+        )
     }
 
     /// A [`BatchingLogClient`] that exports OTLP logs to the collector (see
     /// [`create_log_client`]). [`close`](Self::close) flushes and closes it.
     pub fn log_client(&self, opts: LogClientOptions) -> Result<Arc<BatchingLogClient>> {
-        self.check_open("log_client")?;
-        let lc = Arc::new(create_log_client(&self.inner.config, opts)?);
-        let closer = Arc::clone(&lc);
-        self.on_close(move || {
-            Box::pin(async move {
-                let _ = closer.close().await;
-            })
-        });
-        Ok(lc)
+        self.create_managed(
+            "log_client",
+            || Ok(Arc::new(create_log_client(&self.inner.config, opts)?)),
+            |lc| {
+                let closer = Arc::clone(lc);
+                Box::new(move || {
+                    Box::pin(async move {
+                        let _ = closer.close().await;
+                    })
+                })
+            },
+        )
     }
 
     /// Starts traces, metrics and logs with the client's configuration (see
     /// [`init_telemetry_with`]). [`close`](Self::close) shuts the handle down.
     pub fn init_telemetry(&self, opts: TelemetryOptions) -> Result<TelemetryHandle> {
-        self.check_open("init_telemetry")?;
-        let h = init_telemetry_with(&self.inner.config, opts)?;
-        let closer = h.clone();
-        self.on_close(move || {
-            Box::pin(async move {
-                let _ = closer.shutdown().await;
-            })
-        });
-        Ok(h)
+        self.create_managed(
+            "init_telemetry",
+            || init_telemetry_with(&self.inner.config, opts),
+            |h| {
+                let closer = h.clone();
+                Box::new(move || {
+                    Box::pin(async move {
+                        let _ = closer.shutdown().await;
+                    })
+                })
+            },
+        )
     }
 
     /// Starts tracing with the client's configuration as the defaults of `config` (see
     /// [`tracing_config_from`](crate::tracing_config_from)). [`close`](Self::close) shuts the
     /// handle down.
     pub fn init_tracing(&self, config: TracingConfig) -> Result<TracingHandle> {
-        self.check_open("init_tracing")?;
-        let h = init_tracing_with_collector(config, &self.inner.config)?;
-        let closer = h.clone();
-        self.on_close(move || {
-            Box::pin(async move {
-                let _ = closer.shutdown().await;
-            })
-        });
-        Ok(h)
+        self.create_managed(
+            "init_tracing",
+            || init_tracing_with_collector(config, &self.inner.config),
+            |h| {
+                let closer = h.clone();
+                Box::new(move || {
+                    Box::pin(async move {
+                        let _ = closer.shutdown().await;
+                    })
+                })
+            },
+        )
     }
 
     /// Flushes and shuts down every log client, exporter and telemetry handle created through
     /// the client, then closes its connections. Idempotent.
     pub async fn close(&self) {
-        self.inner.on_close.close().await;
+        let callbacks = {
+            let mut state = self.close_state();
+            if state.closed {
+                Vec::new()
+            } else {
+                state.closed = true;
+                std::mem::take(&mut state.callbacks)
+            }
+        };
+        for cb in callbacks {
+            cb().await;
+        }
         self.inner.transport.close();
         self.inner.probe.close();
     }
 
-    /// `CANCELLED` once [`close`](Self::close) was called (same rule in every language).
-    fn check_open(&self, operation: &str) -> Result<()> {
-        if self.is_closed() || self.inner.on_close.is_closed() {
+    fn close_state(&self) -> std::sync::MutexGuard<'_, CloseState> {
+        self.inner.close.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `build` and registers its shutdown hook atomically with respect to
+    /// [`close`](Self::close), failing with `CANCELLED` (before config validation, global
+    /// mutation, or starting any resource) once closed.
+    fn create_managed<T, Build, MakeClose>(
+        &self,
+        operation: &str,
+        build: Build,
+        make_close: MakeClose,
+    ) -> Result<T>
+    where
+        Build: FnOnce() -> Result<T>,
+        MakeClose: FnOnce(&T) -> CloseFn,
+    {
+        let mut state = self.close_state();
+        if state.closed || self.inner.transport.is_closed() {
             return Err(Error::cancelled(format!("{operation}: client is closed")));
         }
-        Ok(())
+        let value = build()?;
+        state.callbacks.push(make_close(&value));
+        Ok(value)
     }
 
     /// Whether [`OtelCollectorClient::close`] was called.
     pub fn is_closed(&self) -> bool {
-        self.inner.transport.is_closed()
+        self.inner.transport.is_closed() || self.close_state().closed
     }
 }
 

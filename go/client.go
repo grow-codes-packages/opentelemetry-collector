@@ -149,14 +149,21 @@ func (c *Client) isClosed() bool {
 	return c.closed
 }
 
+func (c *Client) checkOpen(operation string) error {
+	if c.isClosed() {
+		return &Error{Code: ErrorCodeCancelled, Message: operation + ": client is closed"}
+	}
+	return nil
+}
+
 // Ping makes an authenticated round trip and returns its latency: an empty OTLP trace
 // export (POST <traces endpoint> with an empty protobuf body, or TraceService/Export
 // with an empty message over gRPC). The collector stores nothing for it.
 // AUTHENTICATION / PERMISSION_DENIED when an authenticator or gateway rejects Headers.
 func (c *Client) Ping(ctx context.Context) (time.Duration, error) {
 	const op = "ping"
-	if c.isClosed() {
-		return 0, &Error{Code: ErrorCodeCancelled, Message: op + ": client is closed"}
+	if err := c.checkOpen(op); err != nil {
+		return 0, err
 	}
 	start := time.Now()
 	if c.grpc != nil {
@@ -188,8 +195,8 @@ var (
 // responses or the image tag.
 func (c *Client) ServerVersion(ctx context.Context) (string, error) {
 	const op = "serverVersion"
-	if c.isClosed() {
-		return "", &Error{Code: ErrorCodeCancelled, Message: op + ": client is closed"}
+	if err := c.checkOpen(op); err != nil {
+		return "", err
 	}
 	res, err := c.zpages.t.do(ctx, c.zpages.get(op, "/debug/servicez", "text/html"))
 	if err == nil {
@@ -233,14 +240,20 @@ func (c *Client) TraceQuery() TraceQueryClient { return UnsupportedTraceQueryCli
 // returns UNSUPPORTED.
 func (c *Client) LogQuery() LogQueryClient { return UnsupportedLogQueryClient{} }
 
-// register adds a closer run by Close (newest first).
-func (c *Client) register(fn func(context.Context) error) error {
+// register adds a closer run by Close (newest first). If Close won a concurrent
+// race, fn is called outside the lock to tear down the resource and CANCELLED is
+// returned.
+func (c *Client) register(operation string, fn func(context.Context) error) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
-		return &Error{Code: ErrorCodeCancelled, Message: "client is closed"}
+		c.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), c.cfg.ExportTimeout+5*time.Second)
+		defer cancel()
+		_ = fn(ctx)
+		return &Error{Code: ErrorCodeCancelled, Message: operation + ": client is closed"}
 	}
 	c.closers = append(c.closers, fn)
+	c.mu.Unlock()
 	return nil
 }
 
