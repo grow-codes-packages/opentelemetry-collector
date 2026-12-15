@@ -62,7 +62,39 @@ fn blocking_client() {
     assert_eq!(c.block_on(async { 7 }), 7);
     c.close();
     c.close();
-    assert_eq!(c.ping().unwrap_err().code(), ErrorCode::Cancelled);
+    let assert_closed = |err: sdk::Error, op: &str| {
+        assert_eq!(err.code(), ErrorCode::Cancelled, "{err}");
+        assert!(!err.is_retryable(), "{err}");
+        assert_eq!(err.message(), format!("{op}: client is closed"), "{err}");
+    };
+    assert_closed(c.ping().unwrap_err(), "ping");
+    assert_closed(c.health().unwrap_err(), "health");
+    assert_closed(
+        c.wait_until_ready(std::time::Duration::from_secs(1))
+            .unwrap_err(),
+        "health",
+    );
+    assert_closed(c.server_version().unwrap_err(), "serverVersion");
+    assert_closed(c.async_client().log_exporter().unwrap_err(), "log_exporter");
+    assert_closed(
+        c.async_client().log_client(Default::default()).unwrap_err(),
+        "log_client",
+    );
+    assert_closed(
+        c.async_client()
+            .init_telemetry(Default::default())
+            .unwrap_err(),
+        "init_telemetry",
+    );
+    assert_closed(
+        c.async_client()
+            .init_tracing(
+                sdk::tracing::TracingConfig::new("svc")
+                    .with_protocol(sdk::tracing::Protocol::Native),
+            )
+            .unwrap_err(),
+        "init_tracing",
+    );
     let _ = Client::from_env();
     let bad = Config::builder()
         .ca_cert_path("/nonexistent")

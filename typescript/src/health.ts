@@ -127,6 +127,7 @@ export class CollectorHealthClient {
    * `TimeoutError` after `timeoutMs` (default 30 000) and `CancelledError` on abort.
    */
   waitUntilReady(timeoutMs = 30_000, options: WaitUntilReadyOptions = {}): Promise<HealthStatus> {
+    if (this.#closed) return Promise.reject(new CancelledError("waitUntilReady: client is closed"));
     const poll: Parameters<typeof pollUntil>[2] = {
       timeoutMs,
       intervalMs: options.intervalMs ?? 500,

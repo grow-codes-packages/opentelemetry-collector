@@ -374,12 +374,15 @@ func apiRecord(r LogRecord, now time.Time) otellog.Record {
 // LogExporter returns a new OTLP log exporter for the client's configuration. Client
 // Close shuts it down.
 func (c *Client) LogExporter() (*OTLPLogExporter, error) {
+	const op = "logExporter"
+	if err := c.checkOpen(op); err != nil {
+		return nil, err
+	}
 	e, err := NewOTLPLogExporter(c.cfg)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.register(e.Shutdown); err != nil {
-		_ = e.Shutdown(context.Background())
+	if err := c.register(op, e.Shutdown); err != nil {
 		return nil, err
 	}
 	return e, nil
@@ -388,12 +391,15 @@ func (c *Client) LogExporter() (*OTLPLogExporter, error) {
 // LogClient returns a BatchingLogClient that exports OTLP logs to the collector (see
 // the package function NewLogClient). Client Close flushes and closes it.
 func (c *Client) LogClient(opts LogClientOptions) (*BatchingLogClient, error) {
+	const op = "logClient"
+	if err := c.checkOpen(op); err != nil {
+		return nil, err
+	}
 	lc, err := NewLogClient(c.cfg, opts)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.register(lc.Close); err != nil {
-		_ = lc.Close(context.Background())
+	if err := c.register(op, lc.Close); err != nil {
 		return nil, err
 	}
 	return lc, nil

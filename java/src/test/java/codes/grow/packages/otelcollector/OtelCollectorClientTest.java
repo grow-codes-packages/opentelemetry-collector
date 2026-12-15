@@ -12,6 +12,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import codes.grow.packages.otelcollector.core.AuthenticationException;
 import codes.grow.packages.otelcollector.core.CancelledException;
 import codes.grow.packages.otelcollector.core.EnvReader;
+import codes.grow.packages.otelcollector.core.ErrorCode;
 import codes.grow.packages.otelcollector.core.HealthStatus;
 import codes.grow.packages.otelcollector.core.Hooks;
 import codes.grow.packages.otelcollector.core.Logger;
@@ -28,11 +29,17 @@ import codes.grow.packages.otelcollector.logging.LogInput;
 import codes.grow.packages.otelcollector.tracing.TracingConfig;
 import codes.grow.packages.otelcollector.tracing.TracingConfig.Protocol;
 import codes.grow.packages.otelcollector.tracing.TracingHandle;
+import io.opentelemetry.api.GlobalOpenTelemetry;
+import io.opentelemetry.api.OpenTelemetry;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import mockwebserver3.MockWebServer;
 import mockwebserver3.RecordedRequest;
+import org.assertj.core.api.ThrowableAssert;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -42,12 +49,14 @@ class OtelCollectorClientTest {
 
   @BeforeEach
   void start() throws Exception {
+    GlobalOpenTelemetry.resetForTest();
     server = MockServer.start();
   }
 
   @AfterEach
   void stop() {
     server.close();
+    GlobalOpenTelemetry.resetForTest();
   }
 
   private OtelCollectorClient.Builder builder() {
@@ -371,5 +380,130 @@ class OtelCollectorClientTest {
     }
     assertThatThrownBy(() -> OtelCollectorClient.builder().url("ftp://x").build())
         .isInstanceOf(codes.grow.packages.otelcollector.core.ConfigException.class);
+  }
+
+  private static void assertClosedCancelled(
+      ThrowableAssert.ThrowingCallable call, String operation) {
+    assertThatThrownBy(call)
+        .isInstanceOf(CancelledException.class)
+        .hasMessage(operation + ": client is closed")
+        .satisfies(
+            e -> {
+              CancelledException ce = (CancelledException) e;
+              assertThat(ce.code()).isEqualTo(ErrorCode.CANCELLED);
+              assertThat(ce.retryable()).isFalse();
+            });
+  }
+
+  private static long logBatchThreadCount() {
+    return Thread.getAllStackTraces().keySet().stream()
+        .filter(t -> "grow-otelcollector-log-batch".equals(t.getName()) && t.isAlive())
+        .count();
+  }
+
+  @Test
+  void initTelemetryNoArgClosesWithClient() {
+    server.fallback(ex -> TestSupport.send(ex, 200, "application/x-protobuf", new byte[0]));
+    TelemetryHandle tel;
+    try (OtelCollectorClient c = builder().serviceName("svc-tel-default").build()) {
+      tel = c.initTelemetry();
+      assertThat(tel.isShutdown()).isFalse();
+      assertThat(GlobalOpenTelemetry.isSet()).isTrue();
+    }
+    assertThat(tel.isShutdown()).isTrue();
+  }
+
+  @Test
+  void closedClientFactoriesRejectWithCancelledWithoutStartingResources() {
+    assertThat(GlobalOpenTelemetry.isSet()).isFalse();
+    long batchThreadsBefore = logBatchThreadCount();
+    OtelCollectorClient c = builder().serviceName("svc-closed").build();
+    c.close();
+
+    AtomicInteger factoryCalls = new AtomicInteger();
+    TelemetryOptions opts =
+        TelemetryOptions.builder()
+            .setGlobal(true)
+            .spanExporterFactory(
+                cfg -> {
+                  factoryCalls.incrementAndGet();
+                  throw new AssertionError("spanExporterFactory must not run on a closed client");
+                })
+            .resourceDetector(
+                ResourceDetector.of(
+                    Map.of(),
+                    path -> {
+                      factoryCalls.incrementAndGet();
+                      throw new AssertionError("resourceDetector must not run on a closed client");
+                    }))
+            .build();
+    TracingConfig tracingCfg = TracingConfig.builder("explicit").setGlobal(true).build();
+
+    assertClosedCancelled(c::initTelemetry, "initTelemetry");
+    assertClosedCancelled(() -> c.initTelemetry(opts), "initTelemetry");
+    assertClosedCancelled(c::initTracing, "initTracing");
+    assertClosedCancelled(() -> c.initTracing(tracingCfg), "initTracing");
+    assertClosedCancelled(c::logClient, "logClient");
+    assertClosedCancelled(() -> c.logClient(BatchOptions.defaults()), "logClient");
+    assertClosedCancelled(c::logExporter, "logExporter");
+
+    assertThat(GlobalOpenTelemetry.isSet()).isFalse();
+    assertThat(factoryCalls.get()).isZero();
+    assertThat(logBatchThreadCount()).isEqualTo(batchThreadsBefore);
+    assertThat(server.requests()).isEmpty();
+  }
+
+  @Test
+  void closedClientFactoriesTakePrecedenceOverConfigErrors() {
+    GlobalOpenTelemetry.set(OpenTelemetry.noop());
+    OtelCollectorClient c = builder().serviceName("svc-closed-precedence").build();
+    c.close();
+
+    TracingConfig nativeTracing =
+        TracingConfig.builder("svc").protocol(Protocol.NATIVE).setGlobal(false).build();
+    TracingConfig badPropagatorTracing =
+        TracingConfig.builder("svc")
+            .propagators(List.of("unknown-propagator"))
+            .setGlobal(false)
+            .build();
+    TracingConfig globalTracing = TracingConfig.builder("svc").setGlobal(true).build();
+
+    assertClosedCancelled(c::initTelemetry, "initTelemetry");
+    assertClosedCancelled(() -> c.initTelemetry(TelemetryOptions.defaults()), "initTelemetry");
+    assertClosedCancelled(() -> c.initTelemetry(null), "initTelemetry");
+    assertClosedCancelled(c::initTracing, "initTracing");
+    assertClosedCancelled(() -> c.initTracing(nativeTracing), "initTracing");
+    assertClosedCancelled(() -> c.initTracing(badPropagatorTracing), "initTracing");
+    assertClosedCancelled(() -> c.initTracing(globalTracing), "initTracing");
+    assertClosedCancelled(() -> c.initTracing(null), "initTracing");
+    assertClosedCancelled(c::logClient, "logClient");
+    assertClosedCancelled(() -> c.logClient(null), "logClient");
+    assertClosedCancelled(c::logExporter, "logExporter");
+  }
+
+  @Test
+  void lateRegisterClosesResourceAndIncludesOperationName() {
+    OtelCollectorClient c = builder().serviceName("svc-late-reg").build();
+    c.close();
+
+    AtomicBoolean defaultClosed = new AtomicBoolean();
+    assertClosedCancelled(() -> c.register(() -> defaultClosed.set(true)), "register");
+    assertThat(defaultClosed.get()).isTrue();
+
+    AtomicBoolean opClosed = new AtomicBoolean();
+    assertClosedCancelled(() -> c.register(() -> opClosed.set(true), "initTracing"), "initTracing");
+    assertThat(opClosed.get()).isTrue();
+
+    AtomicBoolean throwingClosed = new AtomicBoolean();
+    assertClosedCancelled(
+        () ->
+            c.register(
+                () -> {
+                  throwingClosed.set(true);
+                  throw new IllegalStateException("close failure");
+                },
+                "logClient"),
+        "logClient");
+    assertThat(throwingClosed.get()).isTrue();
   }
 }

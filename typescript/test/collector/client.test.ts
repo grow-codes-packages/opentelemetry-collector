@@ -1,8 +1,11 @@
+import { metrics, propagation, trace } from "@opentelemetry/api";
+import { W3CTraceContextPropagator } from "@opentelemetry/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   AuthenticationError,
   CancelledError,
   CollectorHealthClient,
+  ConfigError,
   NotFoundError,
   OtelCollectorClient,
   OtelCollectorConfig,
@@ -396,5 +399,153 @@ describe("client lifecycle", () => {
     const hc = c.healthClient;
     await expect(hc.health()).rejects.toBeInstanceOf(CancelledError);
     await expect(hc.serverVersion()).rejects.toBeInstanceOf(CancelledError);
+    await expect(hc.waitUntilReady(10)).rejects.toMatchObject({
+      code: "CANCELLED",
+      retryable: false,
+      message: "waitUntilReady: client is closed",
+    });
+  });
+
+  it("closed client rejects all 4 factories with CANCELLED before validation or starting resources", async () => {
+    const assertClosed = (fn: () => unknown, operation: string): void => {
+      let caught: unknown;
+      try {
+        fn();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(CancelledError);
+      expect(caught).toBeInstanceOf(OtelCollectorError);
+      expect(caught).not.toBeInstanceOf(ConfigError);
+      const err = caught as CancelledError;
+      expect(err.code).toBe("CANCELLED");
+      expect(err.retryable).toBe(false);
+      expect(err.message).toBe(`${operation}: client is closed`);
+    };
+
+    trace.disable();
+    metrics.disable();
+    propagation.disable();
+    const tracerDelegate = (): unknown =>
+      (trace.getTracerProvider() as { getDelegate?: () => unknown }).getDelegate?.();
+    const tracerBefore = tracerDelegate();
+    const meterBefore = metrics.getMeterProvider();
+    const propFieldsBefore = propagation.fields();
+
+    const s = await fullCollector();
+    const c = clientFor(s);
+    await c.close();
+
+    let detectCalled = false;
+    assertClosed(
+      () =>
+        c.initTelemetry({
+          setGlobal: true,
+          metrics: { runtimeMetrics: true },
+          detect: {
+            readFile: () => {
+              detectCalled = true;
+              return undefined;
+            },
+          },
+        }),
+      "initTelemetry",
+    );
+    expect(detectCalled).toBe(false);
+    // Precedence over ConfigError: invalid protocol / exportIntervalMs still yield CANCELLED.
+    assertClosed(
+      () => c.initTelemetry({ traces: { protocol: "native" }, metrics: { exportIntervalMs: -1 } }),
+      "initTelemetry",
+    );
+
+    let propFactoryCalled = false;
+    assertClosed(
+      () =>
+        c.initTracing(
+          { serviceName: "svc", setGlobal: true, propagators: ["custom"] },
+          {
+            propagators: {
+              custom: () => {
+                propFactoryCalled = true;
+                return new W3CTraceContextPropagator();
+              },
+            },
+          },
+        ),
+      "initTracing",
+    );
+    expect(propFactoryCalled).toBe(false);
+    assertClosed(() => c.initTracing({ protocol: "native", serviceName: "" }), "initTracing");
+
+    assertClosed(() => c.logClient(), "logClient");
+    assertClosed(() => c.logClient({ batch: { maxBatchSize: 0 } }), "logClient");
+    assertClosed(() => c.logExporter(), "logExporter");
+
+    // No OTel global was registered and no HTTP requests were made.
+    expect(tracerDelegate()).toBe(tracerBefore);
+    expect(metrics.getMeterProvider()).toBe(meterBefore);
+    expect(propagation.fields()).toEqual(propFieldsBefore);
+    expect(s.requests).toHaveLength(0);
+    await expect(c.close()).resolves.toBeUndefined();
+  });
+
+  it("rejects all 4 factories with CANCELLED while close() is in progress", async () => {
+    const s = await fullCollector({ "/v1/logs": { delayMs: 80, body: OTLP_OK } });
+    const c = clientFor(s);
+    const logs = c.logClient();
+    logs.send({ message: "inflight" });
+
+    const closing = c.close();
+    for (const [op, call] of [
+      ["initTelemetry", () => c.initTelemetry({ traces: { protocol: "native" } })],
+      ["initTracing", () => c.initTracing({ protocol: "native", serviceName: "" })],
+      ["logClient", () => c.logClient({ batch: { maxBatchSize: 0 } })],
+      ["logExporter", () => c.logExporter()],
+    ] as const) {
+      let caught: unknown;
+      try {
+        call();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(CancelledError);
+      expect((caught as CancelledError).code).toBe("CANCELLED");
+      expect((caught as CancelledError).retryable).toBe(false);
+      expect((caught as CancelledError).message).toBe(`${op}: client is closed`);
+    }
+    await closing;
+    await c.close();
+  });
+
+  it("shuts down a resource and names the operation when close() races with construction", async () => {
+    const s = await fullCollector();
+    const c = clientFor(s);
+    let caught: unknown;
+    try {
+      c.initTracing(
+        { setGlobal: false, propagators: ["trigger"] },
+        {
+          propagators: {
+            trigger: () => {
+              void c.close();
+              return new W3CTraceContextPropagator();
+            },
+          },
+        },
+      );
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(CancelledError);
+    expect((caught as CancelledError).code).toBe("CANCELLED");
+    expect((caught as CancelledError).retryable).toBe(false);
+    expect((caught as CancelledError).message).toBe("initTracing: client is closed");
+    await c.close();
+
+    // Transport closed directly is also detected by #ensureOpen.
+    const c2 = clientFor(s);
+    await c2.transport.close();
+    expect(() => c2.logExporter()).toThrow("logExporter: client is closed");
+    await c2.close();
   });
 });

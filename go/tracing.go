@@ -180,6 +180,10 @@ func InitTracing(ctx context.Context, cfg TracingConfig, opts ...TracingOption) 
 // InitTracing starts tracing with the client's configuration as the defaults of cfg
 // (see TracingConfigFrom; WithEnv is ignored). Client Close shuts the handle down.
 func (c *Client) InitTracing(ctx context.Context, cfg TracingConfig, opts ...TracingOption) (*TracingHandle, error) {
+	const op = "initTracing"
+	if err := c.checkOpen(op); err != nil {
+		return nil, err
+	}
 	if cfg.Protocol == ProtocolNative {
 		return nil, ConfigError("tracing: protocol native is not supported by the OpenTelemetry Collector; use grpc or http/protobuf")
 	}
@@ -191,8 +195,7 @@ func (c *Client) InitTracing(ctx context.Context, cfg TracingConfig, opts ...Tra
 	if err != nil {
 		return nil, err
 	}
-	if err := c.register(h.Shutdown); err != nil {
-		_ = h.Shutdown(context.Background())
+	if err := c.register(op, h.Shutdown); err != nil {
 		return nil, err
 	}
 	return h, nil

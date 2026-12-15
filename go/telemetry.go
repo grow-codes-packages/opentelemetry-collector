@@ -168,12 +168,15 @@ func InitTelemetryFromEnv(ctx context.Context, explicit Config, opts ...Telemetr
 // InitTelemetry starts telemetry with the client's configuration (see the package
 // function InitTelemetry). Client Close shuts the handle down.
 func (c *Client) InitTelemetry(ctx context.Context, opts ...TelemetryOption) (*TelemetryHandle, error) {
+	const op = "initTelemetry"
+	if err := c.checkOpen(op); err != nil {
+		return nil, err
+	}
 	h, err := InitTelemetry(ctx, c.cfg, opts...)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.register(h.Shutdown); err != nil {
-		_ = h.Shutdown(context.Background())
+	if err := c.register(op, h.Shutdown); err != nil {
 		return nil, err
 	}
 	return h, nil
