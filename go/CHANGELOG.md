@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/grow-codes-packages/opentelemetry-collector/compare/go/v0.2.0...go/v0.2.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* check closed state before starting factories and name operation in CANCELLED error (GRO-1479) ([#33](https://github.com/grow-codes-packages/opentelemetry-collector/issues/33)) ([d928ea8](https://github.com/grow-codes-packages/opentelemetry-collector/commit/d928ea8be8491b840477678bdcba6a3566a23e1f))
+
 ## [0.2.0](https://github.com/grow-codes-packages/opentelemetry-collector/compare/go/v0.1.1...go/v0.2.0) (2026-11-20)
 
 
