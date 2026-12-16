@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.1](https://github.com/grow-codes-packages/opentelemetry-collector/compare/java-v0.2.0...java-v0.2.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* check closed state before starting factories and name operation in CANCELLED error (GRO-1479) ([#33](https://github.com/grow-codes-packages/opentelemetry-collector/issues/33)) ([d928ea8](https://github.com/grow-codes-packages/opentelemetry-collector/commit/d928ea8be8491b840477678bdcba6a3566a23e1f))
+
+
+### Dependencies
+
+* **java:** Bump org.apache.maven:apache-maven from 3.9.12 to 3.10.2 in /java in the java group across 1 directory ([#24](https://github.com/grow-codes-packages/opentelemetry-collector/issues/24)) ([92333a8](https://github.com/grow-codes-packages/opentelemetry-collector/commit/92333a8bd17862ac5640bcac7af721d8e85f4397))
+
 ## [0.2.0](https://github.com/grow-codes-packages/opentelemetry-collector/compare/java-v0.1.1...java-v0.2.0) (2026-11-20)
 
 

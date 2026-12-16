@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.1](https://github.com/grow-codes-packages/opentelemetry-collector/compare/typescript-v0.2.0...typescript-v0.2.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* check closed state before starting factories and name operation in CANCELLED error (GRO-1479) ([#33](https://github.com/grow-codes-packages/opentelemetry-collector/issues/33)) ([d928ea8](https://github.com/grow-codes-packages/opentelemetry-collector/commit/d928ea8be8491b840477678bdcba6a3566a23e1f))
+
+
+### Dependencies
+
+* **typescript:** Bump cross-spawn from 7.0.6 to 7.1.2 in /typescript ([#26](https://github.com/grow-codes-packages/opentelemetry-collector/issues/26)) ([520e7a1](https://github.com/grow-codes-packages/opentelemetry-collector/commit/520e7a19a3d81bc4b45f007dc531c1dc27df91bc))
+* **typescript:** Bump the typescript group across 1 directory with 5 updates ([#23](https://github.com/grow-codes-packages/opentelemetry-collector/issues/23)) ([be94dba](https://github.com/grow-codes-packages/opentelemetry-collector/commit/be94dba16199596e64d36830850acc0bdf29ed02))
+
 ## [0.2.0](https://github.com/grow-codes-packages/opentelemetry-collector/compare/typescript-v0.1.1...typescript-v0.2.0) (2026-11-20)
 
 
